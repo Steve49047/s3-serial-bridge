@@ -1,10 +1,13 @@
 #include "uart_bridge.h"
 
 #include <string.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "driver/uart.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include "sdkconfig.h"
@@ -78,7 +81,7 @@ static void ring_push(const uint8_t *data, size_t n)
     s_total += n;
 }
 
-static esp_err_t uart_install(void)
+static esp_err_t uart_install_pins(int tx, int rx)
 {
     esp_err_t err = uart_driver_install(UART_PORT, RX_DRV_BUF, TX_DRV_BUF, 0, NULL, 0);
     if (err != ESP_OK) {
@@ -95,14 +98,20 @@ static esp_err_t uart_install(void)
     };
     err = uart_param_config(UART_PORT, &cfg);
     if (err != ESP_OK) return err;
-    err = uart_set_pin(UART_PORT, s_tx_pin, s_rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    err = uart_set_pin(UART_PORT, tx, rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (err != ESP_OK) ESP_LOGE(TAG, "set_pin 失败: %s", esp_err_to_name(err));
     return err;
+}
+
+static esp_err_t uart_install(void)
+{
+    return uart_install_pins(s_tx_pin, s_rx_pin);
 }
 
 static void rx_task(void *arg)
 {
     uint8_t tmp[512];
+    int64_t last_log = 0;
     while (1) {
         lock();
         if (s_paused) {
@@ -111,7 +120,19 @@ static void rx_task(void *arg)
             continue;
         }
         int n = uart_read_bytes(UART_PORT, tmp, sizeof(tmp), pdMS_TO_TICKS(10));
-        if (n > 0) ring_push(tmp, (size_t)n);
+        if (n > 0) {
+            ring_push(tmp, (size_t)n);
+            // 串口日志里也能看到收到的原始字节，方便没有 WiFi 时直接排障
+            int64_t now = esp_timer_get_time();
+            if (now - last_log > 500000) {
+                last_log = now;
+                char hex[3 * 12 + 1];
+                size_t m = (size_t)n > 12 ? 12 : (size_t)n;
+                for (size_t i = 0; i < m; i++) sprintf(hex + i * 3, "%02x ", tmp[i]);
+                hex[m * 3] = 0;
+                ESP_LOGI(TAG, "收到 %d 字节: %s", n, hex);
+            }
+        }
         unlock();
         if (n == 0) vTaskDelay(1);   // 让出 CPU
     }
@@ -278,6 +299,80 @@ size_t uart_bridge_read_since(uint64_t since, uint8_t *out, size_t max,
     if (lost)     *lost = l;
     unlock();
     return n;
+}
+
+esp_err_t uart_bridge_wire_probe(int *rx_when_tx_high, int *rx_when_tx_low,
+                                 int *rx_pullup, int *rx_pulldown)
+{
+    int hi = -1, lo = -1, pu = -1, pd = -1;
+
+    lock();
+    s_paused = true;                 // 持锁即可保证 rx_task 不在读
+    uart_driver_delete(UART_PORT);
+
+    gpio_reset_pin((gpio_num_t)s_tx_pin);
+    gpio_set_direction((gpio_num_t)s_tx_pin, GPIO_MODE_OUTPUT);
+    gpio_reset_pin((gpio_num_t)s_rx_pin);
+    gpio_set_direction((gpio_num_t)s_rx_pin, GPIO_MODE_INPUT);
+    gpio_set_pull_mode((gpio_num_t)s_rx_pin, GPIO_FLOATING);
+
+    gpio_set_level((gpio_num_t)s_tx_pin, 1);          // TX 输出高
+    vTaskDelay(pdMS_TO_TICKS(3));
+    hi = gpio_get_level((gpio_num_t)s_rx_pin);
+
+    gpio_set_level((gpio_num_t)s_tx_pin, 0);          // TX 输出低
+    vTaskDelay(pdMS_TO_TICKS(3));
+    lo = gpio_get_level((gpio_num_t)s_rx_pin);
+
+    gpio_set_direction((gpio_num_t)s_tx_pin, GPIO_MODE_INPUT);   // TX 变高阻，只测 RX 自身
+    gpio_set_pull_mode((gpio_num_t)s_rx_pin, GPIO_PULLUP_ONLY);
+    vTaskDelay(pdMS_TO_TICKS(3));
+    pu = gpio_get_level((gpio_num_t)s_rx_pin);
+    gpio_set_pull_mode((gpio_num_t)s_rx_pin, GPIO_PULLDOWN_ONLY);
+    vTaskDelay(pdMS_TO_TICKS(3));
+    pd = gpio_get_level((gpio_num_t)s_rx_pin);
+    gpio_set_pull_mode((gpio_num_t)s_rx_pin, GPIO_FLOATING);
+
+    esp_err_t err = uart_install();   // 恢复 UART 引脚
+    s_paused = false;
+    unlock();
+
+    if (rx_when_tx_high) *rx_when_tx_high = hi;
+    if (rx_when_tx_low)  *rx_when_tx_low  = lo;
+    if (rx_pullup)       *rx_pullup       = pu;
+    if (rx_pulldown)     *rx_pulldown     = pd;
+
+    ESP_LOGW(TAG, "硬件探测 TX%d/RX%d: TX高→RX=%d TX低→RX=%d 上拉=%d 下拉=%d",
+             s_tx_pin, s_rx_pin, hi, lo, pu, pd);
+    return err;
+}
+
+size_t uart_bridge_pad_loopback(const uint8_t *payload, size_t len,
+                                uint8_t *out, size_t max)
+{
+    size_t got = 0;
+    if (!payload || len == 0 || !out || max == 0) return 0;
+
+    lock();
+    s_paused = true;
+    uart_driver_delete(UART_PORT);
+
+    // TX、RX 用同一个引脚：GPIO 矩阵内部回环，验证 UART 驱动本身
+    esp_err_t err = uart_install_pins(s_tx_pin, s_tx_pin);
+    if (err == ESP_OK) {
+        uart_flush_input(UART_PORT);
+        uart_write_bytes(UART_PORT, (const char *)payload, len);
+        vTaskDelay(pdMS_TO_TICKS(30));
+        int n = uart_read_bytes(UART_PORT, out, max, pdMS_TO_TICKS(200));
+        if (n > 0) got = (size_t)n;
+        uart_driver_delete(UART_PORT);
+    }
+
+    uart_install();                  // 恢复成正常的两脚
+    s_paused = false;
+    unlock();
+    ESP_LOGW(TAG, "片内回环: 发 %u 字节，回 %u 字节", (unsigned)len, (unsigned)got);
+    return got;
 }
 
 uint64_t uart_bridge_seq(void)

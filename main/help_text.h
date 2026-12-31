@@ -33,19 +33,39 @@ GET /api/pins?tx=17&rx=18     运行时改引脚（会重装 UART，存 NVS）
 
 三、读数据（序号式增量读取，不会重复也不会丢同步）
 ----------------------------------------
+GET /api/rx?max=200
+  不带 since 时只返回"从现在开始的新数据"（串口监视器的正常语义）
+  返回 {"ok":true,"seq":1644,"next":1644+len,"len":N,"lost":0,"pending":0,"text":"...","hex":"..."}
+  seq 是本次起点，next 是下一次该带的 since；pending 是缓冲里还剩多少没读
+  lost>0 说明缓冲溢出丢了这么多字节（缓冲 64 KB）
+
 GET /api/rx?since=0&max=4096
-  返回 {"ok":true,"seq":0,"next":4096,"len":4096,"lost":0,"text":"...","hex":"..."}
-  since 是上次返回的 next；lost>0 说明缓冲溢出丢了这么多字节（缓冲 64 KB）
+  since=0 显式指定时从缓冲最老的一字节开始回放（看历史用这个）
 
   fmt=raw   返回裸二进制，响应头带 X-Seq-Next / X-Len / X-Lost
-  fmt=hex   返回 JSON，text 里是十六进制
+  fmt=hex   返回 JSON，hex 里是十六进制
   nf=1      本次绕过过滤规则（看原始数据）
   flush=1   把还没遇到换行的残行也吐出来
 
-GET /api/stream[?since=0][&fmt=hex]
+GET /api/stream[&since=0][&fmt=hex]
   chunked 持续推流，等价于 tail -f：curl -N "http://s3serial.local/api/stream"
+  不带 since 时只推新数据
   空闲 500 ms 会把残行（比如没有换行的提示符）刷出来
   单次连接最长 600 秒，断开重连即可
+
+GET /api/selfcheck
+  硬件自检，接线排不通时先跑这个：
+  把 TX 脚当普通 GPIO 拉高/拉低，读 RX 脚电平，判断两脚之间有没有导线；
+  再给 RX 加上拉/下拉，判断它是不是悬空；最后用"TX/RX 同一引脚"做片内回环，
+  验证 UART 驱动本身。
+  返回 {"wire_ok":true,"rx_when_tx_high":1,"rx_when_tx_low":0,
+        "rx_pullup":1,"rx_pulldown":0,"loop_hex":"41 42 ...","verdict":"线通 ..."}
+
+  判定速查：
+    rx_when_tx_high=1 且 rx_when_tx_low=0   → 两脚之间线是通的
+    两者都 0                                → RX 被拉低（接错到 GND / 目标板没上电）
+    两者都 1                                → RX 被拉高（接到 3V3/5V）
+    loop_hex 是 41 42 43...                 → UART 驱动正常
 
 四、过滤（只抓你要的值 / 屏蔽噪音，规则存 NVS）
 ----------------------------------------

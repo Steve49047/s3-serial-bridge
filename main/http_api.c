@@ -285,8 +285,9 @@ static esp_err_t h_rx(httpd_req_t *req)
     uint64_t since = 0, next = 0, lost = 0;
     size_t max = 4096;
     bool raw = false, nf = false, flush = false;
+    bool since_given = false;
 
-    if (qp(req, "since", v, sizeof(v)))  since = strtoull(v, NULL, 10);
+    if (qp(req, "since", v, sizeof(v))) { since = strtoull(v, NULL, 10); since_given = true; }
     if (qp(req, "max", v, sizeof(v))) {
         long m = strtol(v, NULL, 10);
         if (m > 0) max = ((size_t)m > RX_MAX_CHUNK) ? RX_MAX_CHUNK : (size_t)m;
@@ -296,6 +297,9 @@ static esp_err_t h_rx(httpd_req_t *req)
     }
     if (qp(req, "nf", v, sizeof(v)))    nf = atoi(v) != 0;
     if (qp(req, "flush", v, sizeof(v))) flush = atoi(v) != 0;
+
+    // 不传 since 时只看"从现在开始的新数据"，避免每次 curl 都回放历史
+    if (!since_given) since = uart_bridge_seq();
 
     uint8_t *data = malloc(max);
     if (!data) return send_err(req, "内存不足");
@@ -331,21 +335,22 @@ static esp_err_t h_rx(httpd_req_t *req)
         return r;
     }
 
-    char *text = malloc(src_len + 2);
-    char *hexs = malloc(src_len * 3 + 2);
+    char *text = malloc(src_len * 6 + 8);          // 非 ASCII 展开成 \u00XX 要 6 倍空间
+    char *hexs = malloc(src_len * 3 + 8);
     if (!text || !hexs) { free(text); free(hexs); free(data); free(filt); return send_err(req, "内存不足"); }
-    json_escape(src, src_len, text, src_len + 2);
+    json_escape(src, src_len, text, src_len * 6 + 8);
     for (size_t i = 0; i < src_len; i++) sprintf(hexs + i * 3, "%02x ", src[i]);
     hexs[src_len * 3] = 0;
 
-    size_t cap = src_len * 4 + 512;
+    size_t cap = src_len * 9 + 512;
     char *buf = malloc(cap);
     if (!buf) { free(text); free(hexs); free(data); free(filt); return send_err(req, "内存不足"); }
     snprintf(buf, cap,
-             "{\"ok\":true,\"seq\":%llu,\"next\":%llu,\"len\":%u,\"lost\":%llu,"
+             "{\"ok\":true,\"seq\":%llu,\"next\":%llu,\"len\":%u,\"lost\":%llu,\"pending\":%u,"
              "\"filtered\":%s,\"text\":\"%s\",\"hex\":\"%s\"}",
              (unsigned long long)since, (unsigned long long)next, (unsigned)src_len,
-             (unsigned long long)lost, use_filter ? "true" : "false", text, hexs);
+             (unsigned long long)lost, (unsigned)uart_bridge_buffered(),
+             use_filter ? "true" : "false", text, hexs);
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -361,6 +366,7 @@ static esp_err_t h_stream(httpd_req_t *req)
     uint64_t since = 0;
     bool hex = false, nf = false;
     if (qp(req, "since", v, sizeof(v))) since = strtoull(v, NULL, 10);
+    else                                since = uart_bridge_seq();   // 默认只推新的
     if (qp(req, "fmt", v, sizeof(v)))   hex = !strcmp(v, "hex");
     if (qp(req, "nf", v, sizeof(v)))    nf = atoi(v) != 0;
 
@@ -476,6 +482,41 @@ static esp_err_t h_tx(httpd_req_t *req)
     return send_json(req, buf);
 }
 
+// 硬件自检：判断 17/18 之间到底有没有线、是不是被钳住，以及 UART 驱动本身是否正常
+static esp_err_t h_selfcheck(httpd_req_t *req)
+{
+    int hi = -1, lo = -1, pu = -1, pd = -1;
+    uart_bridge_wire_probe(&hi, &lo, &pu, &pd);
+
+    static const uint8_t pat[8] = { 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48 };
+    uint8_t out[64];
+    size_t got = uart_bridge_pad_loopback(pat, sizeof(pat), out, sizeof(out));
+
+    char loop_hex[3 * 64 + 1];
+    for (size_t i = 0; i < got; i++) sprintf(loop_hex + i * 3, "%02x ", out[i]);
+    loop_hex[got * 3] = 0;
+
+    const char *verdict;
+    if (hi == 1 && lo == 0)      verdict = "线通: TX 高时 RX=1、TX 低时 RX=0，两脚之间确有导线";
+    else if (hi == 0 && lo == 0) verdict = "RX 被恒定拉低: 线接到了 GND，或目标板未上电把 TX 钳在 0V";
+    else if (hi == 1 && lo == 1) verdict = "RX 被恒定拉高: 接到了 3V3/5V，或对方一直输出高";
+    else                         verdict = "RX 悬空: 两脚之间没有导线（杜邦线没接触上）";
+
+    int tx, rx;
+    uart_bridge_get_pins(&tx, &rx);
+
+    char buf[640];
+    snprintf(buf, sizeof(buf),
+             "{\"ok\":true,\"tx\":%d,\"rx\":%d,"
+             "\"rx_when_tx_high\":%d,\"rx_when_tx_low\":%d,"
+             "\"rx_pullup\":%d,\"rx_pulldown\":%d,"
+             "\"wire_ok\":%s,\"loop_len\":%u,\"loop_hex\":\"%s\",\"verdict\":\"%s\"}",
+             tx, rx, hi, lo, pu, pd,
+             (hi == 1 && lo == 0) ? "true" : "false",
+             (unsigned)got, loop_hex, verdict);
+    return send_json(req, buf);
+}
+
 static esp_err_t h_clear(httpd_req_t *req)
 {
     uart_bridge_clear();
@@ -544,6 +585,7 @@ esp_err_t http_api_start(void)
         { .uri = "/api/pins",   .method = HTTP_GET,  .handler = h_pins       },
         { .uri = "/api/filter", .method = HTTP_GET,  .handler = h_filter     },
         { .uri = "/api/rx",     .method = HTTP_GET,  .handler = h_rx         },
+        { .uri = "/api/selfcheck", .method = HTTP_GET, .handler = h_selfcheck },
         { .uri = "/api/stream", .method = HTTP_GET,  .handler = h_stream     },
         { .uri = "/api/tx",     .method = HTTP_GET,  .handler = h_tx         },
         { .uri = "/api/tx",     .method = HTTP_POST, .handler = h_tx         },
