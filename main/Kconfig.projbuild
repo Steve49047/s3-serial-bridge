@@ -1,0 +1,36 @@
+menu "S3 串口桥配置"
+
+    config SERIAL_DEFAULT_SSID
+        string "默认 WiFi SSID"
+        default "CMCC-E5FR"
+        help
+            上电后自动连接的 WiFi 名称。之后可用 /api/wifi 修改，会存进 NVS。
+
+    config SERIAL_DEFAULT_PASS
+        string "默认 WiFi 密码"
+        default "zct79sb2"
+
+    config SERIAL_AP_PASS
+        string "兜底热点密码（≥8 位，短于 8 位则开放）"
+        default "12345678"
+
+    config SERIAL_UART_PORT
+        int "UART 端口"
+        range 1 2
+        default 1
+        help
+            默认 1。不要选 0（UART0 是日志控制台，会被抢占）。
+
+    config SERIAL_TX_GPIO
+        int "TX GPIO"
+        default 17
+
+    config SERIAL_RX_GPIO
+        int "RX GPIO"
+        default 18
+
+    config SERIAL_DEFAULT_BAUD
+        int "默认波特率"
+        default 115200
+
+endmenu

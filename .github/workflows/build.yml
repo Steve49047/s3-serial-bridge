@@ -1,0 +1,43 @@
+name: build
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: idf.py build
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.2.2
+          target: esp32s3
+          path: '.'
+
+      - name: merge bin (0x0 单文件)
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.2.2
+          target: esp32s3
+          path: '.'
+          command: >-
+            python -m esptool --chip esp32s3 merge_bin --fill-flash-size 4MB
+            -o build/s3-serial-bridge-merged.bin
+            0x0 build/bootloader/bootloader.bin
+            0x8000 build/partition_table/partition-table.bin
+            0x10000 build/s3-serial-bridge.bin
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: s3-serial-bridge-firmware
+          path: |
+            build/s3-serial-bridge-merged.bin
+            build/s3-serial-bridge.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+            build/flash_args
