@@ -2,7 +2,6 @@ name: build
 
 on:
   push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -18,7 +17,8 @@ jobs:
           target: esp32s3
           path: '.'
 
-      - name: merge bin (0x0 单文件)
+      - name: merge bin (0x0 单文件，失败不影响上传)
+        continue-on-error: true
         uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: v5.2.2
@@ -32,12 +32,13 @@ jobs:
             0x10000 build/s3-serial-bridge.bin
 
       - name: upload
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: s3-serial-bridge-firmware
+          if-no-files-found: warn
           path: |
-            build/s3-serial-bridge-merged.bin
-            build/s3-serial-bridge.bin
-            build/bootloader/bootloader.bin
-            build/partition_table/partition-table.bin
+            build/*.bin
+            build/bootloader/*.bin
+            build/partition_table/*.bin
             build/flash_args
