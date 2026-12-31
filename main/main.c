@@ -13,6 +13,8 @@
 #include "uart_bridge.h"
 #include "wifi_mgr.h"
 #include "http_api.h"
+#include "filter.h"
+#include "mdns_adv.h"
 
 static const char *TAG = "main";
 
@@ -25,11 +27,13 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    filter_init();
     ESP_ERROR_CHECK(uart_bridge_init());
     ESP_ERROR_CHECK(wifi_mgr_start());
+    mdns_adv_start();          // 失败不影响其他功能
     ESP_ERROR_CHECK(http_api_start());
 
-    ESP_LOGI(TAG, "启动完成，用串口终端或浏览器访问 http://<IP>/");
+    ESP_LOGI(TAG, "启动完成，浏览器访问 http://%s.local/ ，文档 /api/help", mdns_adv_host());
     ESP_LOGI(TAG, "示例: curl http://<IP>/api/status");
 
     while (1) {

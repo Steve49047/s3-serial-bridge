@@ -15,7 +15,10 @@
 
 #include "uart_bridge.h"
 #include "wifi_mgr.h"
+#include "filter.h"
+#include "mdns_adv.h"
 #include "webui.h"
+#include "help_text.h"
 
 static const char *TAG = "http";
 
@@ -23,6 +26,7 @@ static const char *TAG = "http";
 #define TX_BODY_MAX    8192
 #define STREAM_CHUNK   2048
 #define STREAM_MAX_SEC 600
+#define FILT_SLACK     1024
 
 /* ---------------- 工具函数 ---------------- */
 
@@ -57,8 +61,8 @@ static void url_decode(const char *src, char *dst, size_t dstlen)
     dst[o] = 0;
 }
 
-// 把任意字节序列转成 JSON 安全字符串（控制字符/非 ASCII 用 \u00XX）
-static size_t json_escape(const uint8_t *in, size_t n, char *out, size_t outlen)
+// 任意字节 → JSON 安全字符串（控制字符/非 ASCII 用 \u00XX）
+static void json_escape(const uint8_t *in, size_t n, char *out, size_t outlen)
 {
     size_t o = 0;
     for (size_t i = 0; i < n && o + 8 < outlen; i++) {
@@ -71,7 +75,6 @@ static size_t json_escape(const uint8_t *in, size_t n, char *out, size_t outlen)
         else { o += (size_t)snprintf(out + o, outlen - o, "\\u%04x", c); }
     }
     out[o] = 0;
-    return o;
 }
 
 static int hex_nibble(char c)
@@ -82,7 +85,6 @@ static int hex_nibble(char c)
     return -1;
 }
 
-// "41 42 0a" / "41420a" → 字节流
 static size_t parse_hex(const char *s, uint8_t *out, size_t max)
 {
     size_t o = 0;
@@ -127,7 +129,7 @@ static esp_err_t h_index(httpd_req_t *req)
 static esp_err_t h_status(httpd_req_t *req)
 {
     char ip[20], ssid[33], ap[33];
-    char buf[640];
+    char buf[896];
     uint8_t db; char par; uint8_t sb;
     int tx, rx;
 
@@ -138,17 +140,22 @@ static esp_err_t h_status(httpd_req_t *req)
     uart_bridge_get_pins(&tx, &rx);
 
     snprintf(buf, sizeof(buf),
-             "{\"ok\":true,\"wifi\":{\"connected\":%s,\"ip\":\"%s\",\"ssid\":\"%s\",\"ap\":\"%s\"},"
+             "{\"ok\":true,"
+             "\"wifi\":{\"connected\":%s,\"ip\":\"%s\",\"ssid\":\"%s\",\"ap\":\"%s\"},"
              "\"uart\":{\"port\":%d,\"baud\":%u,\"data\":%u,\"parity\":\"%c\",\"stop\":%u,\"tx\":%d,\"rx\":%d},"
+             "\"filter\":{\"enabled\":%s,\"mode\":\"%s\",\"rules\":%d},"
              "\"rx_total\":%llu,\"tx_total\":%llu,\"buffered\":%u,\"dropped\":%llu,"
-             "\"uptime_s\":%lld,\"heap_free\":%u}",
+             "\"mdns\":\"%s.local\",\"uptime_s\":%lld,\"heap_free\":%u}",
              wifi_mgr_connected() ? "true" : "false", ip, ssid, ap,
              CONFIG_SERIAL_UART_PORT,
              (unsigned)uart_bridge_get_baud(), (unsigned)db, par, (unsigned)sb, tx, rx,
+             filter_enabled() ? "true" : "false",
+             filter_exclude_mode() ? "exclude" : "include", filter_count(),
              (unsigned long long)uart_bridge_seq(),
              (unsigned long long)uart_bridge_tx_bytes(),
              (unsigned)uart_bridge_buffered(),
              (unsigned long long)uart_bridge_dropped(),
+             mdns_adv_host(),
              (long long)(esp_timer_get_time() / 1000000),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT));
     return send_json(req, buf);
@@ -206,12 +213,78 @@ static esp_err_t h_pins(httpd_req_t *req)
     return send_json(req, buf);
 }
 
+static esp_err_t h_filter(httpd_req_t *req)
+{
+    char v[160];
+    char dec[160];
+
+    if (qp(req, "add", v, sizeof(v))) {
+        url_decode(v, dec, sizeof(dec));
+        esp_err_t e = filter_add(dec);
+        if (e == ESP_ERR_NO_MEM) return send_err(req, "规则已满（最多 8 条）");
+        if (e != ESP_OK) return send_err(req, "规则非法（1..31 字符）");
+    }
+    if (qp(req, "del", v, sizeof(v))) {
+        if (filter_del(atoi(v)) != ESP_OK) return send_err(req, "索引越界");
+    }
+    if (qp(req, "clear", v, sizeof(v))) {
+        if (atoi(v)) filter_clear();
+    }
+    if (qp(req, "mode", v, sizeof(v))) {
+        if (!strcmp(v, "exclude")) filter_set_exclude_mode(true);
+        else if (!strcmp(v, "include")) filter_set_exclude_mode(false);
+        else return send_err(req, "mode=include|exclude");
+    }
+    if (qp(req, "on", v, sizeof(v))) {
+        filter_set_enabled(atoi(v) != 0);
+    }
+
+    char buf[512];
+    int o = snprintf(buf, sizeof(buf),
+                     "{\"ok\":true,\"enabled\":%s,\"mode\":\"%s\",\"count\":%d,\"rules\":[",
+                     filter_enabled() ? "true" : "false",
+                     filter_exclude_mode() ? "exclude" : "include",
+                     filter_count());
+    for (int i = 0; i < filter_count(); i++) {
+        const char *r = filter_rule(i);
+        char esc[96];
+        json_escape((const uint8_t *)r, strlen(r), esc, sizeof(esc));
+        o += snprintf(buf + o, sizeof(buf) - o, "%s\"%s\"", i ? "," : "", esc);
+    }
+    snprintf(buf + o, sizeof(buf) - o, "]}");
+    return send_json(req, buf);
+}
+
+static esp_err_t h_help_text(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_send(req, HELP_TEXT, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_help_html(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_sendstr_chunk(req,
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>串口桥技术文档</title><style>"
+        "body{background:#0e1116;color:#cfd8e3;margin:0;padding:14px;"
+        "font:13px/1.6 ui-monospace,Menlo,Consolas,monospace}"
+        "pre{white-space:pre-wrap;word-break:break-word;margin:0}"
+        "a{color:#58a6ff}"
+        "</style></head><body><pre>");
+    httpd_resp_sendstr_chunk(req, HELP_TEXT);
+    httpd_resp_sendstr_chunk(req, "</pre></body></html>");
+    httpd_resp_sendstr_chunk(req, NULL);
+    return ESP_OK;
+}
+
 static esp_err_t h_rx(httpd_req_t *req)
 {
     char v[32];
     uint64_t since = 0, next = 0, lost = 0;
     size_t max = 4096;
-    bool raw = false, hex = false;
+    bool raw = false, nf = false, flush = false;
 
     if (qp(req, "since", v, sizeof(v)))  since = strtoull(v, NULL, 10);
     if (qp(req, "max", v, sizeof(v))) {
@@ -220,12 +293,28 @@ static esp_err_t h_rx(httpd_req_t *req)
     }
     if (qp(req, "fmt", v, sizeof(v))) {
         if (!strcmp(v, "raw")) raw = true;
-        else if (!strcmp(v, "hex")) hex = true;
     }
+    if (qp(req, "nf", v, sizeof(v)))    nf = atoi(v) != 0;
+    if (qp(req, "flush", v, sizeof(v))) flush = atoi(v) != 0;
 
     uint8_t *data = malloc(max);
     if (!data) return send_err(req, "内存不足");
     size_t n = uart_bridge_read_since(since, data, max, &next, &lost);
+
+    uint8_t *filt = NULL;
+    size_t fn = n;
+    bool use_filter = filter_enabled() && !nf && !raw;
+    if (use_filter || (flush && filter_enabled())) {
+        filt = malloc(max + FILT_SLACK);
+        if (filt) {
+            fn = filter_apply(data, n, filt, max);
+            if (flush) fn += filter_flush(filt + fn, FILT_SLACK - 16);
+        }
+    } else if (flush) {
+        // 无过滤时 flush 无意义（数据本来就有）
+    }
+    const uint8_t *src = filt ? filt : data;
+    size_t src_len = filt ? fn : n;
 
     if (raw) {
         char h[32];
@@ -235,74 +324,106 @@ static esp_err_t h_rx(httpd_req_t *req)
         httpd_resp_set_hdr(req, "X-Len", h);
         snprintf(h, sizeof(h), "%llu", (unsigned long long)lost);
         httpd_resp_set_hdr(req, "X-Lost", h);
+        httpd_resp_set_hdr(req, "X-Filtered", "0");
         httpd_resp_set_type(req, "application/octet-stream");
         esp_err_t r = httpd_resp_send(req, (const char *)data, n);
-        free(data);
+        free(data); free(filt);
         return r;
     }
 
-    // JSON：text + hex 两份都给，方便 curl 直接看
-    char *text = malloc(n + 2);
-    char *hexs = malloc(n * 3 + 2);
-    if (!text || !hexs) { free(text); free(hexs); free(data); return send_err(req, "内存不足"); }
-    json_escape(data, n, text, n + 2);
-    for (size_t i = 0; i < n; i++) sprintf(hexs + i * 3, "%02x ", data[i]);
-    hexs[n * 3] = 0;
+    char *text = malloc(src_len + 2);
+    char *hexs = malloc(src_len * 3 + 2);
+    if (!text || !hexs) { free(text); free(hexs); free(data); free(filt); return send_err(req, "内存不足"); }
+    json_escape(src, src_len, text, src_len + 2);
+    for (size_t i = 0; i < src_len; i++) sprintf(hexs + i * 3, "%02x ", src[i]);
+    hexs[src_len * 3] = 0;
 
-    char *buf = malloc(n * 3 + n + 512);
-    if (!buf) { free(text); free(hexs); free(data); return send_err(req, "内存不足"); }
-    snprintf(buf, n * 3 + n + 512,
-             "{\"ok\":true,\"seq\":%llu,\"next\":%llu,\"len\":%u,\"lost\":%llu,\"text\":\"%s\",\"hex\":\"%s\"}",
-             (unsigned long long)since, (unsigned long long)next, (unsigned)n,
-             (unsigned long long)lost, text, hexs);
+    size_t cap = src_len * 4 + 512;
+    char *buf = malloc(cap);
+    if (!buf) { free(text); free(hexs); free(data); free(filt); return send_err(req, "内存不足"); }
+    snprintf(buf, cap,
+             "{\"ok\":true,\"seq\":%llu,\"next\":%llu,\"len\":%u,\"lost\":%llu,"
+             "\"filtered\":%s,\"text\":\"%s\",\"hex\":\"%s\"}",
+             (unsigned long long)since, (unsigned long long)next, (unsigned)src_len,
+             (unsigned long long)lost, use_filter ? "true" : "false", text, hexs);
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     esp_err_t r = httpd_resp_sendstr(req, buf);
-    free(buf); free(text); free(hexs); free(data);
+    free(buf); free(text); free(hexs); free(data); free(filt);
     return r;
 }
 
-// 持续推流：curl -N http://IP/api/stream 等价于 tail -f 串口
+// 持续推流：curl -N .../api/stream 等价于 tail -f 串口
 static esp_err_t h_stream(httpd_req_t *req)
 {
     char v[32];
     uint64_t since = 0;
-    bool hex = false;
+    bool hex = false, nf = false;
     if (qp(req, "since", v, sizeof(v))) since = strtoull(v, NULL, 10);
-    if (qp(req, "fmt", v, sizeof(v))) hex = !strcmp(v, "hex");
+    if (qp(req, "fmt", v, sizeof(v)))   hex = !strcmp(v, "hex");
+    if (qp(req, "nf", v, sizeof(v)))    nf = atoi(v) != 0;
 
-    uint8_t *data = malloc(STREAM_CHUNK);
-    char    *out  = malloc(STREAM_CHUNK * (hex ? 3 : 1) + 8);
-    if (!data || !out) { free(data); free(out); return send_err(req, "内存不足"); }
+    const size_t chunk = STREAM_CHUNK;
+    uint8_t *data = malloc(chunk);
+    uint8_t *filt = malloc(chunk + FILT_SLACK);
+    char    *out  = malloc((chunk + FILT_SLACK) * (hex ? 3 : 1) + 8);
+    if (!data || !filt || !out) { free(data); free(filt); free(out); return send_err(req, "内存不足"); }
+
+    bool use_filter = filter_enabled() && !nf;
 
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
 
     int64_t deadline = esp_timer_get_time() + (int64_t)STREAM_MAX_SEC * 1000000;
+    int64_t last_data = esp_timer_get_time();
 
     while (1) {
         uint64_t next, lost;
-        size_t n = uart_bridge_read_since(since, data, STREAM_CHUNK, &next, &lost);
-        if (n == 0) {
+        size_t n = uart_bridge_read_since(since, data, chunk, &next, &lost);
+
+        const uint8_t *src;
+        size_t src_len;
+
+        if (n > 0) {
+            last_data = esp_timer_get_time();
+            if (use_filter) {
+                src_len = filter_apply(data, n, filt, chunk);
+                src = filt;
+            } else {
+                src_len = n;
+                src = data;
+            }
+            since = next;
+        } else {
+            if (use_filter && filter_pending() && (esp_timer_get_time() - last_data) > 500000) {
+                src_len = filter_flush(filt, FILT_SLACK);
+                src = filt;
+            } else {
+                if (esp_timer_get_time() > deadline) break;
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+        }
+
+        if (src_len == 0) {
             if (esp_timer_get_time() > deadline) break;
-            vTaskDelay(pdMS_TO_TICKS(100));
+            vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
+
         size_t o = 0;
         if (hex) {
-            for (size_t i = 0; i < n; i++) o += (size_t)snprintf(out + o, 4, "%02x ", data[i]);
+            for (size_t i = 0; i < src_len; i++) o += (size_t)snprintf(out + o, 4, "%02x ", src[i]);
         } else {
-            memcpy(out, data, n);
-            o = n;
+            memcpy(out, src, src_len);
+            o = src_len;
         }
         if (httpd_resp_send_chunk(req, out, o) != ESP_OK) break;
-        since = next;
         if (esp_timer_get_time() > deadline) break;
     }
 
-    free(data);
-    free(out);
+    free(data); free(filt); free(out);
     httpd_resp_send_chunk(req, NULL, 0);
     return ESP_OK;
 }
@@ -313,7 +434,6 @@ static esp_err_t h_tx(httpd_req_t *req)
     size_t body_len = 0;
     esp_err_t err = ESP_OK;
 
-    // 1) POST 裸 body 直接透传
     if (req->method == HTTP_POST) {
         size_t len = req->content_len;
         if (len > TX_BODY_MAX) return send_err(req, "body 超过 8192 字节");
@@ -330,11 +450,9 @@ static esp_err_t h_tx(httpd_req_t *req)
             body_len = len;
             err = uart_bridge_write((uint8_t *)body, body_len);
             free(body);
-            body = NULL;
         }
     }
 
-    // 2) 查询串：text=... 或 hex=...
     char *v = malloc(TX_BODY_MAX);
     char *dec = malloc(TX_BODY_MAX);
     if (!v || !dec) { free(v); free(dec); return send_err(req, "内存不足"); }
@@ -405,7 +523,7 @@ esp_err_t http_api_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.uri_match_fn      = httpd_uri_match_wildcard;
-    cfg.max_uri_handlers  = 20;
+    cfg.max_uri_handlers  = 24;
     cfg.stack_size        = 8192;
     cfg.lru_purge_enable  = true;
 
@@ -417,25 +535,27 @@ esp_err_t http_api_start(void)
     }
 
     static const httpd_uri_t uris[] = {
-        { .uri = "/",           .method = HTTP_GET,  .handler = h_index   },
-        { .uri = "/api/status", .method = HTTP_GET,  .handler = h_status  },
-        { .uri = "/api/baud",   .method = HTTP_GET,  .handler = h_baud    },
-        { .uri = "/api/format", .method = HTTP_GET,  .handler = h_format  },
-        { .uri = "/api/pins",   .method = HTTP_GET,  .handler = h_pins    },
-        { .uri = "/api/rx",     .method = HTTP_GET,  .handler = h_rx      },
-        { .uri = "/api/stream", .method = HTTP_GET,  .handler = h_stream  },
-        { .uri = "/api/tx",     .method = HTTP_GET,  .handler = h_tx      },
-        { .uri = "/api/tx",     .method = HTTP_POST, .handler = h_tx      },
-        { .uri = "/api/clear",  .method = HTTP_GET,  .handler = h_clear   },
-        { .uri = "/api/wifi",   .method = HTTP_GET,  .handler = h_wifi    },
-        { .uri = "/api/restart",.method = HTTP_GET,  .handler = h_restart },
+        { .uri = "/",           .method = HTTP_GET,  .handler = h_index      },
+        { .uri = "/help",       .method = HTTP_GET,  .handler = h_help_html  },
+        { .uri = "/api/help",   .method = HTTP_GET,  .handler = h_help_text  },
+        { .uri = "/api/status", .method = HTTP_GET,  .handler = h_status     },
+        { .uri = "/api/baud",   .method = HTTP_GET,  .handler = h_baud       },
+        { .uri = "/api/format", .method = HTTP_GET,  .handler = h_format     },
+        { .uri = "/api/pins",   .method = HTTP_GET,  .handler = h_pins       },
+        { .uri = "/api/filter", .method = HTTP_GET,  .handler = h_filter     },
+        { .uri = "/api/rx",     .method = HTTP_GET,  .handler = h_rx         },
+        { .uri = "/api/stream", .method = HTTP_GET,  .handler = h_stream     },
+        { .uri = "/api/tx",     .method = HTTP_GET,  .handler = h_tx         },
+        { .uri = "/api/tx",     .method = HTTP_POST, .handler = h_tx         },
+        { .uri = "/api/clear",  .method = HTTP_GET,  .handler = h_clear      },
+        { .uri = "/api/wifi",   .method = HTTP_GET,  .handler = h_wifi       },
+        { .uri = "/api/restart",.method = HTTP_GET,  .handler = h_restart    },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         err = httpd_register_uri_handler(srv, &uris[i]);
         if (err != ESP_OK) ESP_LOGW(TAG, "注册 %s 失败", uris[i].uri);
     }
 
-    ESP_LOGI(TAG, "HTTP :80 已启动，端点 /api/status /api/baud /api/format "
-                  "/api/pins /api/rx /api/stream /api/tx /api/clear /api/wifi /api/restart");
+    ESP_LOGI(TAG, "HTTP :80 就绪，技术文档 /api/help 或 /help");
     return ESP_OK;
 }

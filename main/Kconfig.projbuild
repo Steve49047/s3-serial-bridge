@@ -29,6 +29,12 @@ menu "S3 串口桥配置"
         int "RX GPIO"
         default 18
 
+    config SERIAL_MDNS_HOST
+        string "mDNS 主机名（访问 http://名字.local）"
+        default "s3serial"
+        help
+            只填主机名，不含 .local。IP 变化时用这个名字访问更方便。
+
     config SERIAL_DEFAULT_BAUD
         int "默认波特率"
         default 115200

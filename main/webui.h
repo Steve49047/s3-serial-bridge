@@ -53,6 +53,7 @@ button.primary:hover{background:#2b7cf5}
   <select id="sb" onchange="applyFormat()"><option>1</option><option>2</option></select>
   <button onclick="toggleHex()" id="hexBtn">显示: 文本</button>
   <button onclick="clearBuf()">清屏</button>
+  <a href="/help" target="_blank" style="margin-left:auto;color:#58a6ff;text-decoration:none;font-size:13px">技术文档 /help</a>
 </div>
 
 <pre id="term"></pre>
@@ -118,9 +119,10 @@ function status(){
     document.getElementById('sb').value = u.stop;
     document.getElementById('dot').className = 'dot' + (j.wifi.connected ? ' on' : '');
     document.getElementById('statText').textContent =
-      (j.wifi.connected ? j.wifi.ip : 'WiFi 未连接 / AP '+j.wifi.ap) +
+      (j.wifi.connected ? j.wifi.ip : 'WiFi 未连接 / AP '+j.wifi.ap) + ' (' + j.mdns + ') ' +
       ' · ' + u.baud + ' ' + u.data + u.parity + u.stop +
-      ' · RX ' + j.rx_total + ' B · TX ' + j.tx_total + ' B';
+      ' · RX ' + j.rx_total + ' B · TX ' + j.tx_total + ' B' +
+      ' · 过滤 ' + (j.filter.enabled ? (j.filter.mode === 'include' ? '只留' : '屏蔽') + j.filter.rules + '条' : '关');
   }).catch(function(){});
 }
 
