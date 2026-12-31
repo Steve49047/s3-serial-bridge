@@ -76,11 +76,30 @@ esp_err_t wifi_mgr_start(void)
 
     load_creds();
 
+    // 必须先初始化 netif 与默认事件循环，否则 esp_netif_create_default_wifi_* 会返回
+    // ESP_ERR_INVALID_STATE（0x103），表现为开机 abort 重启
+    esp_err_t e = esp_netif_init();
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "esp_netif_init: %s", esp_err_to_name(e));
+        return e;
+    }
+    e = esp_event_loop_create_default();
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "event_loop_create_default: %s", esp_err_to_name(e));
+        return e;
+    }
+
     esp_timer_create_args_t targs = { .callback = retry_cb, .name = "wifi_retry" };
     ESP_ERROR_CHECK(esp_timer_create(&targs, &s_retry_timer));
 
     s_sta_netif = esp_netif_create_default_wifi_sta();
-    esp_netif_create_default_wifi_ap();
+    if (!s_sta_netif) {
+        ESP_LOGE(TAG, "创建 STA netif 失败");
+        return ESP_FAIL;
+    }
+    if (!esp_netif_create_default_wifi_ap()) {
+        ESP_LOGW(TAG, "创建 AP netif 失败，兜底热点不可用");
+    }
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
