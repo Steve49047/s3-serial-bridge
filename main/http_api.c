@@ -298,8 +298,13 @@ static esp_err_t h_rx(httpd_req_t *req)
     if (qp(req, "nf", v, sizeof(v)))    nf = atoi(v) != 0;
     if (qp(req, "flush", v, sizeof(v))) flush = atoi(v) != 0;
 
-    // 不传 since 时只看"从现在开始的新数据"，避免每次 curl 都回放历史
-    if (!since_given) since = uart_bridge_seq();
+    // 不传 since 时返回当前缓冲里全部可读数据（"现在窗口里有什么"），
+    // 想连续 tail 就用上次的 next 当 since，或者用 /api/stream
+    if (!since_given) {
+        uint64_t total = uart_bridge_seq();
+        uint64_t buffered = (uint64_t)uart_bridge_buffered();
+        since = (total > buffered) ? (total - buffered) : 0;
+    }
 
     uint8_t *data = malloc(max);
     if (!data) return send_err(req, "内存不足");
@@ -366,7 +371,11 @@ static esp_err_t h_stream(httpd_req_t *req)
     uint64_t since = 0;
     bool hex = false, nf = false;
     if (qp(req, "since", v, sizeof(v))) since = strtoull(v, NULL, 10);
-    else                                since = uart_bridge_seq();   // 默认只推新的
+    else {
+        uint64_t total = uart_bridge_seq();
+        uint64_t buffered = (uint64_t)uart_bridge_buffered();
+        since = (total > buffered) ? (total - buffered) : 0;   // 先补当前缓冲，再跟着推
+    }
     if (qp(req, "fmt", v, sizeof(v)))   hex = !strcmp(v, "hex");
     if (qp(req, "nf", v, sizeof(v)))    nf = atoi(v) != 0;
 
@@ -482,19 +491,11 @@ static esp_err_t h_tx(httpd_req_t *req)
     return send_json(req, buf);
 }
 
-// 硬件自检：判断 17/18 之间到底有没有线、是不是被钳住，以及 UART 驱动本身是否正常
+// 硬件自检：判断 TX/RX 之间到底有没有线、是不是被钳住
 static esp_err_t h_selfcheck(httpd_req_t *req)
 {
     int hi = -1, lo = -1, pu = -1, pd = -1;
     uart_bridge_wire_probe(&hi, &lo, &pu, &pd);
-
-    static const uint8_t pat[8] = { 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48 };
-    uint8_t out[64];
-    size_t got = uart_bridge_pad_loopback(pat, sizeof(pat), out, sizeof(out));
-
-    char loop_hex[3 * 64 + 1];
-    for (size_t i = 0; i < got; i++) sprintf(loop_hex + i * 3, "%02x ", out[i]);
-    loop_hex[got * 3] = 0;
 
     const char *verdict;
     if (hi == 1 && lo == 0)      verdict = "线通: TX 高时 RX=1、TX 低时 RX=0，两脚之间确有导线";
@@ -505,15 +506,14 @@ static esp_err_t h_selfcheck(httpd_req_t *req)
     int tx, rx;
     uart_bridge_get_pins(&tx, &rx);
 
-    char buf[640];
+    char buf[512];
     snprintf(buf, sizeof(buf),
              "{\"ok\":true,\"tx\":%d,\"rx\":%d,"
              "\"rx_when_tx_high\":%d,\"rx_when_tx_low\":%d,"
              "\"rx_pullup\":%d,\"rx_pulldown\":%d,"
-             "\"wire_ok\":%s,\"loop_len\":%u,\"loop_hex\":\"%s\",\"verdict\":\"%s\"}",
+             "\"wire_ok\":%s,\"verdict\":\"%s\"}",
              tx, rx, hi, lo, pu, pd,
-             (hi == 1 && lo == 0) ? "true" : "false",
-             (unsigned)got, loop_hex, verdict);
+             (hi == 1 && lo == 0) ? "true" : "false", verdict);
     return send_json(req, buf);
 }
 

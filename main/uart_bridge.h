@@ -26,10 +26,6 @@ size_t    uart_bridge_read_since(uint64_t since, uint8_t *out, size_t max,
 esp_err_t uart_bridge_wire_probe(int *rx_when_tx_high, int *rx_when_tx_low,
                                  int *rx_pullup, int *rx_pulldown);
 
-// 片内回环：TX/RX 同一引脚，发 payload 再读回来，验证 UART 驱动本身是否正常
-size_t    uart_bridge_pad_loopback(const uint8_t *payload, size_t len,
-                                   uint8_t *out, size_t max);
-
 uint64_t uart_bridge_seq(void);        // 累计接收字节数（同时也是"下一条"序号）
 uint64_t uart_bridge_tx_bytes(void);
 uint64_t uart_bridge_dropped(void);    // 因缓冲溢出被覆盖丢弃的字节数

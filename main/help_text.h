@@ -55,17 +55,16 @@ GET /api/stream[&since=0][&fmt=hex]
 
 GET /api/selfcheck
   硬件自检，接线排不通时先跑这个：
-  把 TX 脚当普通 GPIO 拉高/拉低，读 RX 脚电平，判断两脚之间有没有导线；
-  再给 RX 加上拉/下拉，判断它是不是悬空；最后用"TX/RX 同一引脚"做片内回环，
-  验证 UART 驱动本身。
+  把 TX 脚当普通 GPIO 拉高 / 拉低，读 RX 脚电平，判断两脚之间到底有没有导线；
+  再给 RX 加上拉 / 下拉，判断它是悬空还是被外部钳住。
+  跑完会自动恢复 UART 引脚。
   返回 {"wire_ok":true,"rx_when_tx_high":1,"rx_when_tx_low":0,
-        "rx_pullup":1,"rx_pulldown":0,"loop_hex":"41 42 ...","verdict":"线通 ..."}
+        "rx_pullup":1,"rx_pulldown":0,"verdict":"线通 ..."}
 
   判定速查：
     rx_when_tx_high=1 且 rx_when_tx_low=0   → 两脚之间线是通的
     两者都 0                                → RX 被拉低（接错到 GND / 目标板没上电）
     两者都 1                                → RX 被拉高（接到 3V3/5V）
-    loop_hex 是 41 42 43...                 → UART 驱动正常
 
 四、过滤（只抓你要的值 / 屏蔽噪音，规则存 NVS）
 ----------------------------------------

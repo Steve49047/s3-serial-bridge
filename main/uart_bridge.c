@@ -290,7 +290,8 @@ size_t uart_bridge_read_since(uint64_t since, uint8_t *out, size_t max,
     size_t avail = (size_t)(s_total - since);
     size_t n = avail < max ? avail : max;
 
-    size_t base   = (s_head + RING_CAP - s_count) % RING_CAP;
+    // s_head 就是最老数据所在下标（写入位置是 head+count），直接用它当起点
+    size_t base   = s_head;
     size_t start  = (size_t)(since - oldest);
     for (size_t i = 0; i < n; i++) {
         out[i] = s_ring[(base + start + i) % RING_CAP];
@@ -345,34 +346,6 @@ esp_err_t uart_bridge_wire_probe(int *rx_when_tx_high, int *rx_when_tx_low,
     ESP_LOGW(TAG, "硬件探测 TX%d/RX%d: TX高→RX=%d TX低→RX=%d 上拉=%d 下拉=%d",
              s_tx_pin, s_rx_pin, hi, lo, pu, pd);
     return err;
-}
-
-size_t uart_bridge_pad_loopback(const uint8_t *payload, size_t len,
-                                uint8_t *out, size_t max)
-{
-    size_t got = 0;
-    if (!payload || len == 0 || !out || max == 0) return 0;
-
-    lock();
-    s_paused = true;
-    uart_driver_delete(UART_PORT);
-
-    // TX、RX 用同一个引脚：GPIO 矩阵内部回环，验证 UART 驱动本身
-    esp_err_t err = uart_install_pins(s_tx_pin, s_tx_pin);
-    if (err == ESP_OK) {
-        uart_flush_input(UART_PORT);
-        uart_write_bytes(UART_PORT, (const char *)payload, len);
-        vTaskDelay(pdMS_TO_TICKS(30));
-        int n = uart_read_bytes(UART_PORT, out, max, pdMS_TO_TICKS(200));
-        if (n > 0) got = (size_t)n;
-        uart_driver_delete(UART_PORT);
-    }
-
-    uart_install();                  // 恢复成正常的两脚
-    s_paused = false;
-    unlock();
-    ESP_LOGW(TAG, "片内回环: 发 %u 字节，回 %u 字节", (unsigned)len, (unsigned)got);
-    return got;
 }
 
 uint64_t uart_bridge_seq(void)
