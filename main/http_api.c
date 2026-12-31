@@ -19,6 +19,7 @@
 #include "mdns_adv.h"
 #include "webui.h"
 #include "help_text.h"
+#include "frame.h"
 
 static const char *TAG = "http";
 
@@ -27,6 +28,7 @@ static const char *TAG = "http";
 #define STREAM_CHUNK   2048
 #define STREAM_MAX_SEC 600
 #define FILT_SLACK     1024
+#define FRAME_OUT_MAX   32
 
 /* ---------------- 工具函数 ---------------- */
 
@@ -517,6 +519,136 @@ static esp_err_t h_selfcheck(httpd_req_t *req)
     return send_json(req, buf);
 }
 
+/* ---------------- 帧解析 ---------------- */
+
+typedef struct {
+    uint64_t frames, hb, other, gap, crc_err, junk, lost;
+    uint64_t parsed_upto;         // 已解析到的绝对序号（避免重复统计）
+    uint8_t  last_seq;
+    bool     have_last;
+    uint8_t  last_payload[FRAME_MAX_LEN];
+    size_t   last_plen;
+} frame_stat_t;
+
+static frame_stat_t s_fst;
+
+static void fst_note_frame(uint8_t cmd, uint8_t seq, const uint8_t *pl, size_t plen)
+{
+    s_fst.frames++;
+    if (cmd != FRAME_CMD_HB) { s_fst.other++; return; }
+    s_fst.hb++;
+
+    if (s_fst.have_last && seq != (uint8_t)(s_fst.last_seq + 1)) s_fst.gap++;
+    s_fst.last_seq = seq;
+    s_fst.have_last = true;
+
+    if (plen > 0 && plen <= sizeof(s_fst.last_payload)) {
+        if (s_fst.last_plen == plen && memcmp(s_fst.last_payload, pl, plen) != 0) {
+            char h[3 * 32 + 1];
+            size_t m = plen > 32 ? 32 : plen;
+            for (size_t i = 0; i < m; i++) sprintf(h + i * 3, "%02x ", pl[i]);
+            h[m * 3] = 0;
+            ESP_LOGW(TAG, "心跳载荷变化: %s", h);
+        }
+        memcpy(s_fst.last_payload, pl, plen);
+        s_fst.last_plen = plen;
+    }
+}
+
+// 按帧解析：AA 55 帧头 + CRC 定界，可滤掉心跳，附累计统计
+//   curl ".../api/frames"            只给上次之后的增量
+//   curl ".../api/frames?since=0"    从头回放缓冲里的帧
+//   curl ".../api/frames?hb=0"       不给心跳帧，只看别的
+static esp_err_t h_frames(httpd_req_t *req)
+{
+    char v[32];
+    uint64_t since = 0;
+    bool since_given = false, skip_hb = false;
+    size_t max = 4096;
+
+    if (qp(req, "since", v, sizeof(v))) { since = strtoull(v, NULL, 10); since_given = true; }
+    if (qp(req, "max", v, sizeof(v))) {
+        long m = strtol(v, NULL, 10);
+        if (m > 0) max = ((size_t)m > RX_MAX_CHUNK) ? RX_MAX_CHUNK : (size_t)m;
+    }
+    if (qp(req, "hb", v, sizeof(v))) skip_hb = (atoi(v) == 0);
+
+    // 默认从"已解析到的位置"继续；显式 since 才回放历史
+    uint64_t start = since_given ? since : s_fst.parsed_upto;
+    if (start < s_fst.parsed_upto) start = s_fst.parsed_upto;   // 统计只算新解的部分
+
+    uint8_t *data = malloc(max);
+    char    *items = malloc(FRAME_OUT_MAX * 160 + 32);
+    char    *out   = malloc(FRAME_OUT_MAX * 160 + 640);
+    if (!data || !items || !out) {
+        free(data); free(items); free(out);
+        return send_err(req, "内存不足");
+    }
+
+    uint64_t next = start, lost = 0;
+    size_t n = uart_bridge_read_since(start, data, max, &next, &lost);
+    if (lost) { s_fst.lost += lost; }
+
+    size_t pos = 0, nitem = 0;
+    items[0] = 0;
+
+    while (pos + 1 < n) {
+        if (data[pos] != FRAME_HEADER0 || data[pos + 1] != FRAME_HEADER1) {
+            s_fst.junk++;
+            pos++;
+            continue;
+        }
+        int L = frame_probe(data + pos, n - pos);
+        if (L < 0) break;                        // 帧还没收全
+        if (L == 0) { s_fst.crc_err++; pos++; continue; }
+
+        const uint8_t *f = data + pos;
+        uint8_t cmd = f[3];
+        uint8_t seq = f[4];
+        bool is_hb = (cmd == FRAME_CMD_HB);
+        fst_note_frame(cmd, seq, f + 5, (size_t)(L - 7));
+
+        if (!(is_hb && skip_hb)) {
+            if (nitem < FRAME_OUT_MAX) {
+                char hex[3 * FRAME_MAX_LEN + 1];
+                size_t hl = (size_t)L > FRAME_MAX_LEN ? FRAME_MAX_LEN : (size_t)L;
+                for (size_t k = 0; k < hl; k++) sprintf(hex + k * 3, "%02x ", f[k]);
+                hex[hl * 3] = 0;
+                if (nitem) strncat(items, ",", FRAME_OUT_MAX * 160);
+                size_t used = strlen(items);
+                snprintf(items + used, FRAME_OUT_MAX * 160 - used,
+                         "{\"cmd\":\"%02x\",\"seq\":%u,\"len\":%d,\"hb\":%s,\"hex\":\"%s\"}",
+                         cmd, (unsigned)seq, L, is_hb ? "true" : "false", hex);
+                nitem++;
+            }
+        }
+        pos += (size_t)L;
+
+        if (nitem >= FRAME_OUT_MAX && pos + 2 < n) break;   // 一轮给够就先停
+    }
+
+    s_fst.parsed_upto = start + (uint64_t)pos;
+
+    snprintf(out, FRAME_OUT_MAX * 160 + 640,
+             "{\"ok\":true,\"from\":%llu,\"next\":%llu,\"pending\":%u,"
+             "\"stat\":{\"frames\":%llu,\"hb\":%llu,\"other\":%llu,\"gap\":%llu,"
+             "\"crc_err\":%llu,\"junk\":%llu,\"lost\":%llu},"
+             "\"frames\":[%s]}",
+             (unsigned long long)start,
+             (unsigned long long)(start + (uint64_t)pos),
+             (unsigned)uart_bridge_buffered(),
+             (unsigned long long)s_fst.frames, (unsigned long long)s_fst.hb,
+             (unsigned long long)s_fst.other, (unsigned long long)s_fst.gap,
+             (unsigned long long)s_fst.crc_err, (unsigned long long)s_fst.junk,
+             (unsigned long long)s_fst.lost, items);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    esp_err_t r = httpd_resp_sendstr(req, out);
+    free(data); free(items); free(out);
+    return r;
+}
+
 static esp_err_t h_clear(httpd_req_t *req)
 {
     uart_bridge_clear();
@@ -586,6 +718,7 @@ esp_err_t http_api_start(void)
         { .uri = "/api/filter", .method = HTTP_GET,  .handler = h_filter     },
         { .uri = "/api/rx",     .method = HTTP_GET,  .handler = h_rx         },
         { .uri = "/api/selfcheck", .method = HTTP_GET, .handler = h_selfcheck },
+        { .uri = "/api/frames",    .method = HTTP_GET,  .handler = h_frames     },
         { .uri = "/api/stream", .method = HTTP_GET,  .handler = h_stream     },
         { .uri = "/api/tx",     .method = HTTP_GET,  .handler = h_tx         },
         { .uri = "/api/tx",     .method = HTTP_POST, .handler = h_tx         },

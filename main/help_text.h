@@ -66,10 +66,33 @@ GET /api/selfcheck
     两者都 0                                → RX 被拉低（接错到 GND / 目标板没上电）
     两者都 1                                → RX 被拉高（接到 3V3/5V）
 
-四、过滤（只抓你要的值 / 屏蔽噪音，规则存 NVS）
+四、按帧解析（AA 55 帧头 + CRC16 定界，自动忽略心跳）
 ----------------------------------------
-过滤按“行”生效（\n 分隔），大小写不敏感，最多 8 条规则，每条 <= 31 字符。
+帧格式 AA 55 | 01 | CMD | SEQ | 载荷... | CRC16(小端)
+CRC16 = CCITT-FALSE(poly 0x1021, init 0xFFFF)，覆盖 CMD 起到载荷结尾
 
+GET /api/frames               只给上次解析之后的增量帧
+GET /api/frames?since=0       从头回放缓冲里的帧
+GET /api/frames?hb=0          不给心跳帧（CMD=70），只看其它帧
+GET /api/frames?max=8192      单次取多少字节日志
+
+返回
+  {"ok":true,"from":1644,"next":1700,"pending":0,
+   "stat":{"frames":120,"hb":118,"other":2,"gap":0,"crc_err":0,"junk":0,"lost":0},
+   "frames":[{"cmd":"70","seq":32,"len":14,"hb":true,"hex":"aa 55 01 70 ..."}]}
+
+  stat 说明：
+    frames   累计有效帧
+    hb/other 心跳帧 / 其它帧数量
+    gap      心跳序号跳号次数（丢帧或线路问题）
+    crc_err  帧头对但 CRC 不过的次数（线路干扰）
+    junk     无法识别的字节数（别的设备/速率混进来）
+    lost     环形缓冲溢出丢掉的字节数
+
+  心跳载荷发生变化时会打日志：心跳载荷变化: 04 02 00 00 27 01
+
+五、过滤（只抓你要的值 / 屏蔽噪音，规则存 NVS）
+----------------------------------------
 GET /api/filter
   {"ok":true,"enabled":true,"mode":"exclude","rules":["DEBUG","heartbeat"]}
 
@@ -93,13 +116,13 @@ GET /api/filter
   # 临时看原始数据（不影响已存规则）
   curl "http://s3serial.local/api/rx?since=0&nf=1"
 
-五、发数据
+六、发数据
 ----------
 GET  /api/tx?text=help%0A          文本（%0A 换行，%2B 是 +）
 GET  /api/tx?hex=1b5b41            十六进制
 POST /api/tx                       裸 body 直接透传：printf 'ls\n' | curl -X POST --data-binary @- ...
 
-六、其他
+七、其他
 --------
 GET /api/clear        清空接收缓冲并把序号归零
 GET /api/wifi         查看当前 STA/AP
@@ -108,12 +131,12 @@ GET /api/restart      软重启
 GET /api/help         本文档（纯文本）
 GET /help             本文档（网页版）
 
-七、写进 NVS、不会再丢的东西
+八、写进 NVS、不会再丢的东西
 --------------------------
   波特率、数据位/校验/停止位、TX/RX 引脚、过滤规则与开关、WiFi 账号密码
   （接收缓冲是内存环形区，重启清空，这是正常的）
 
-八、排错
+九、排错
 --------
   连不上：先连热点 S3Serial-XXXX（192.168.4.1）确认设备活着
   扫描找 IP：
